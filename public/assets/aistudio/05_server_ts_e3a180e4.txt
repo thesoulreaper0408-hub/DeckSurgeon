@@ -1,0 +1,331 @@
+diff --git a/server.ts b/server.ts
+index 5e12ecc..51bd3c2 100644
+--- a/server.ts
++++ b/server.ts
+@@ -1,10 +1,11 @@
++import { readGrant, paidLimits, allowance, checkInput, PlanLimitError, type PaidAction } from './src/utils/paidPlan.ts';
+ import express, { type NextFunction, type Request, type Response } from 'express';
+ import crypto from 'node:crypto';
+ import fs from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
+ import { fileURLToPath } from 'node:url';
+-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
++import { GoogleGenAI, ThinkingLevel, type GenerateContentParameters } from '@google/genai';
+ import {
+   FULL_AUDIT_RESPONSE_SCHEMA,
+   FULL_AUDIT_SYSTEM_INSTRUCTION,
+@@ -48,14 +49,8 @@ const PORT = Number(process.env.PORT) || 3000;
+ const MODEL_NAME = 'gemini-4-hydrogen';
+ const AUDIT_TIMEOUT_MS = 90_000;
+ const REROLL_TIMEOUT_MS = 35_000;
+-const PRO_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+-const MAX_QUOTA_CLIENTS = 10_000;
+ 
+-function getEnvProCode(): string | null {
+-  const raw = process.env.PRO_ACCESS_CODE?.trim();
+-  if (!raw || raw === 'MY_PRO_ACCESS_CODE') return null;
+-  return raw;
+-}
++const MAX_QUOTA_CLIENTS = 10_000;
+ 
+ function isServerGatedMode(): boolean {
+   return process.env.DECKSURGEON_GATED_MODE === 'true';
+@@ -76,6 +71,7 @@ function createAiClient(): GoogleGenAI {
+   return new GoogleGenAI({
+     apiKey,
+     httpOptions: {
++      retryOptions: { attempts: 1 },
+       headers: {
+         'User-Agent': 'aistudio-build',
+       },
+@@ -98,6 +94,7 @@ function extractErrorMessage(
+   message: string;
+   retryable: boolean;
+ } {
++  if (err instanceof PlanLimitError) return { status: err.status, message: err.message, retryable: false };
+   if (opts?.timedOut) {
+     return {
+       status: 504,
+@@ -357,40 +354,47 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+     return crypto.timingSafeEqual(hashA, hashB);
+   }
+ 
+-  function mintProToken(): string {
+-    const payload = Buffer.from(
+-      JSON.stringify({
+-        sub: 'decksurgeon_pro',
+-        exp: Date.now() + PRO_SESSION_TTL_MS,
+-      }),
+-      'utf8'
+-    ).toString('base64url');
+-    return `${payload}.${signPayload(payload)}`;
+-  }
+-
+-  function verifyProToken(req: Request): boolean {
+-    if (!getEnvProCode()) return false;
+-    const authHeader = req.headers.authorization;
+-    if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+-    const token = authHeader.slice('Bearer '.length).trim();
+-    const parts = token.split('.');
+-    if (parts.length !== 2) return false;
+-    const [payloadB64, sig] = parts;
+-    const expectedSig = signPayload(payloadB64);
+-    if (!safeEqualStrings(sig, expectedSig)) return false;
+-    try {
+-      const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+-        sub?: string;
+-        exp?: number;
+-      };
+-      return (
+-        decoded.sub === 'decksurgeon_pro' &&
+-        typeof decoded.exp === 'number' &&
+-        decoded.exp > Date.now()
+-      );
+-    } catch {
+-      return false;
++  const planSecret = process.env.DECKSURGEON_PLAN_SECRET ?? '';
++  const configured = Buffer.byteLength(planSecret) >= 32;
++  // Existing free-audit trials require explicit operator opt-in. A request
++  // header or a missing/expired paid credential never enables lab mode.
++  const allowTrial = Boolean(options?.generateAuditRaw) ||
++    (process.env.DECKSURGEON_ALLOW_FREE_LIVE === 'true' && effectiveGatedMode());
++  const paidGrant = (req: Request) => readGrant(
++    req.headers.authorization?.replace(/^Bearer /, '') ?? '', planSecret
++  );
++
++  async function generate(req: Request, kind: PaidAction, op: string, attempt: 1 | 2,
++    contents: GenerateContentParameters['contents'], system: string,
++    config: NonNullable<GenerateContentParameters['config']>, signal: AbortSignal) {
++    const grant = paidGrant(req);
++    if (!grant && !(allowTrial && kind === 'audit' && !req.headers.authorization))
++      throw new PlanLimitError(402, 'Activate a paid pass for live AI. Saved reports and PDF exports remain available.');
++    if (grant && (!quotaStoreAvailable || !(options?.quotaLedgerPath || path.isAbsolute(process.env.DECKSURGEON_QUOTA_STORE_PATH ?? ''))))
++      throw new PlanLimitError(503, 'Configure the paid ledger on persistent storage before running a paid audit.');
++    if (grant && attempt === 1 && await quotaStore.paidUsage(grant, kind) >= allowance(grant))
++      throw new PlanLimitError(402, 'Your allowance for this paid period has been used.');
++    const ai = createAiClient();
++    const count = await ai.models.countTokens({ model: MODEL_NAME, contents, config: { abortSignal: signal } });
++    checkInput(kind, count.totalTokens, system, config.responseSchema);
++    signal.throwIfAborted();
++    if (grant) {
++      const state = await quotaStore.reservePaidAttempt(grant, kind, op, attempt);
++      if (state !== 'ok') throw new PlanLimitError(state === 'duplicate' ? 409 : 402,
++        state === 'duplicate' ? 'This operation already started. Open the existing report or start a new operation.' :
++        'Paid period expired or its usage limit was reached. Your saved reports remain available.');
+     }
++    const response = await ai.models.generateContent({
++      model: MODEL_NAME, contents,
++      config: { ...config, systemInstruction: system, maxOutputTokens: paidLimits[kind].output, abortSignal: signal },
++    });
++    const usage = response.usageMetadata;
++    if (grant && usage?.promptTokenCount != null && usage.totalTokenCount != null) {
++      const output = Math.max(usage.totalTokenCount - usage.promptTokenCount,
++        (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0));
++      await quotaStore.recordPaidUsage(grant, kind, op, attempt, usage.promptTokenCount, output);
++    }
++    return response.text ?? '';
+   }
+ 
+   function mintQuotaToken(clientId: string): string {
+@@ -442,8 +446,9 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+     knownUsed?: number
+   ) {
+     const identity = existingIdentity ?? resolveQuotaIdentity(req);
+-    const proConfigured = Boolean(getEnvProCode());
+-    const proUnlocked = verifyProToken(req);
++    const proConfigured = configured;
++    const grant = paidGrant(req);
++    const proUnlocked = Boolean(grant);
+     const gatedMode = effectiveGatedMode();
+     const freeTeardownLimit = effectiveFreeLimit();
+     let freeTeardownsUsed = knownUsed ?? 0;
+@@ -461,11 +466,11 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+       }
+     }
+     return {
+-      gatedMode,
++      gatedMode: gatedMode || !allowTrial || proUnlocked,
+       proConfigured,
+       proUnlocked,
+-      freeTeardownsUsed,
+-      freeTeardownLimit,
++      freeTeardownsUsed: grant ? await quotaStore.paidUsage(grant, 'audit') : freeTeardownsUsed,
++      freeTeardownLimit: grant ? allowance(grant) : allowTrial ? freeTeardownLimit : 0,
+       quotaToken: identity.quotaToken,
+       reportRetentionDays: quotaStore.getCommittedReportRetentionDays(),
+     };
+@@ -516,54 +521,23 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+   });
+ 
+   app.get('/api/pro-status', (req, res) => {
+-    const configured = Boolean(getEnvProCode());
+-    res.json({
+-      configured,
+-      source: configured ? 'env' : 'unconfigured',
+-      unlocked: verifyProToken(req),
+-      gatedMode: effectiveGatedMode(),
+-    });
++    res.json({ configured, unlocked: Boolean(paidGrant(req)), gatedMode: !allowTrial || effectiveGatedMode() });
+   });
+ 
+-  app.post('/api/unlock-pro', (req, res) => {
+-    const body = (req.body ?? {}) as Record<string, unknown>;
+-    const rawCode = typeof body.code === 'string' ? body.code.trim() : '';
+-    const envCode = getEnvProCode();
+-
+-    if (!envCode) {
+-      res.status(503).json({
+-        unlocked: false,
+-        proConfigured: false,
+-        error:
+-          'Pro access is not configured on this server. Set PRO_ACCESS_CODE in Settings > Secrets and restart.',
+-      });
+-      return;
+-    }
+-
+-    if (rawCode.length < 6 || rawCode.length > 64) {
+-      res.status(400).json({
+-        unlocked: false,
+-        proConfigured: true,
+-        error: 'Access code must be between 6 and 64 characters.',
+-      });
++  app.post('/api/unlock-pro', async (req, res) => {
++    const token = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
++    const grant = readGrant(token, planSecret);
++    if (!grant) {
++      res.status(configured ? 401 : 503).json({ unlocked: false, proConfigured: configured,
++        error: configured ? 'Invalid or expired paid pass.' : 'Paid access has not been configured.' });
+       return;
+     }
+-
+-    if (safeEqualStrings(rawCode, envCode)) {
+-      res.json({
+-        unlocked: true,
+-        proConfigured: true,
+-        source: 'env',
+-        token: mintProToken(),
+-      });
+-      return;
++    try {
++      const used = await quotaStore.paidUsage(grant, 'audit');
++      res.json({ unlocked: true, proConfigured: true, token, limit: allowance(grant), used });
++    } catch {
++      res.status(503).json({ unlocked: false, error: 'The paid usage ledger is unavailable. Please retry.' });
+     }
+-
+-    res.status(401).json({
+-      unlocked: false,
+-      proConfigured: true,
+-      error: 'Invalid Pro access code. Please check your code and try again.',
+-    });
+   });
+ 
+   const VALID_OP_ID = /^[A-Za-z0-9_-]{8,80}$/;
+@@ -764,6 +738,7 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+     const body = (req.body ?? {}) as Record<string, unknown>;
+     const opId = parseOperationId(body?.operationId) ?? `op_${crypto.randomBytes(10).toString('hex')}`;
+     const twoPhase = req.headers['x-decksurgeon-two-phase'] === '1';
++    const requestIdentity = resolveQuotaIdentity(req);
+     let trackedClientId: string | null = null;
+     let operationFinalized = false;
+     let resolveInFlightOp: (() => void) | null = null;
+@@ -776,13 +751,13 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+     }
+ 
+     try {
+-      const quotaIdentity = resolveQuotaIdentity(req);
++      const quotaIdentity = requestIdentity;
+       setQuotaCookie(req, res, quotaIdentity.quotaToken);
+       const gatedMode = effectiveGatedMode();
+-      const proUnlocked = verifyProToken(req);
++      const proUnlocked = Boolean(paidGrant(req));
+       const freeLimit = effectiveFreeLimit();
+       const isGatedRequest = gatedMode && !proUnlocked;
+-      const shouldTrackOperation = isGatedRequest || (twoPhase && quotaStoreAvailable);
++      const shouldTrackOperation = isGatedRequest || proUnlocked || (twoPhase && quotaStoreAvailable);
+ 
+       const rawPayloadBytes = Buffer.byteLength(JSON.stringify(req.body ?? {}), 'utf8');
+       if (rawPayloadBytes > MAX_AUDIT_PAYLOAD_BYTES) {
+@@ -1013,7 +988,6 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+             signal: lifecycle.signal,
+           });
+         }
+-        const ai = createAiClient();
+         const parts: Array<
+           { text: string } | { inlineData: { mimeType: string; data: string } }
+         > = [];
+@@ -1056,23 +1030,10 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+         const callParts = strictRetryHint
+           ? [...parts, { text: `\nIMPORTANT RETRY DIRECTIVE: ${strictRetryHint}` }]
+           : parts;
+-        const response = await ai.models.generateContent({
+-          model: MODEL_NAME,
+-          contents: { parts: callParts },
+-          config: {
+-            abortSignal: lifecycle.signal,
+-            systemInstruction: FULL_AUDIT_SYSTEM_INSTRUCTION,
+-            responseMimeType: 'application/json',
+-            responseSchema: FULL_AUDIT_RESPONSE_SCHEMA,
+-            thinkingConfig: {
+-              thinkingLevel:
+-                analysisDepth === 'deep_forensic'
+-                  ? ThinkingLevel.HIGH
+-                  : ThinkingLevel.MEDIUM,
+-            },
+-          },
+-        });
+-        return response.text ?? '';
++        return generate(req, 'audit', opId, strictRetryHint ? 2 : 1, { parts: callParts }, FULL_AUDIT_SYSTEM_INSTRUCTION, {
++          responseMimeType: 'application/json', responseSchema: FULL_AUDIT_RESPONSE_SCHEMA,
++          thinkingConfig: { thinkingLevel: analysisDepth === 'deep_forensic' ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM },
++        }, lifecycle.signal);
+       };
+ 
+       const parseAndValidate = (rawText: string) => {
+@@ -1186,6 +1147,11 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+       }
+     } catch (err) {
+       if (lifecycle.isDisconnected() || res.writableEnded) return;
++      if (err instanceof PlanLimitError && err.status === 402) {
++        const gateStatus = await buildGateStatus(req, requestIdentity).catch(() => undefined);
++        res.status(402).json({ error: err.message, limitReached: true, retryable: false, gateStatus });
++        return;
++      }
+       if (err instanceof QuotaPersistenceError) {
+         res.status(503).json({
+           error: `Quota ledger persistence error: ${err.message}`,
+@@ -1245,8 +1211,7 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+         return;
+       }
+ 
+-      const ai = createAiClient();
+-
++      const rerollId = parseOperationId(body.operationId) ?? crypto.randomUUID();
+       const prompt = [
+         `ASSET CONTEXT:`,
+         `- Title: ${assetTitle}`,
+@@ -1268,18 +1233,11 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+       ].join('\n');
+ 
+       const runReroll = async (retryHint = '') => {
+-        const response = await ai.models.generateContent({
+-          model: MODEL_NAME,
+-          contents: retryHint ? `${prompt}\n\nIMPORTANT RETRY DIRECTIVE: ${retryHint}` : prompt,
+-          config: {
+-            abortSignal: lifecycle.signal,
+-            systemInstruction: REROLL_SYSTEM_INSTRUCTION,
+-            responseMimeType: 'application/json',
+-            responseSchema: REROLL_RESPONSE_SCHEMA,
+-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+-          },
+-        });
+-        return response.text ?? '';
++        const contents = retryHint ? prompt + '\nIMPORTANT RETRY DIRECTIVE: ' + retryHint : prompt;
++        return generate(req, 'reroll', rerollId, retryHint ? 2 : 1, contents, REROLL_SYSTEM_INSTRUCTION, {
++          responseMimeType: 'application/json', responseSchema: REROLL_RESPONSE_SCHEMA,
++          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
++        }, lifecycle.signal);
+       };
+ 
+       const parseAndValidateAngles = (rawText: string) => {

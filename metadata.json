@@ -1,0 +1,8 @@
+{
+  "name": "DECKSURGEON",
+  "description": "AI review for pitch decks, landing pages and sales copy. Find unclear wording, compare rewrites and collect evidence for your claims.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

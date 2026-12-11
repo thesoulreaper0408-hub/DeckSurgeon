@@ -1,0 +1,31 @@
+diff --git a/src/components/SurgeryRoomView.tsx b/src/components/SurgeryRoomView.tsx
+index f4d5323..2e46aa2 100644
+--- a/src/components/SurgeryRoomView.tsx
++++ b/src/components/SurgeryRoomView.tsx
+@@ -28,6 +28,7 @@ interface RerollUndoSnapshot {
+ }
+ 
+ interface SurgeryRoomViewProps {
++  paidToken: string | null;
+   report: AuditReport;
+   focusedBlockId: string | null;
+   onUpdateRewriteBlock: (blockId: string, updater: (block: RewriteBlock) => RewriteBlock) => void;
+@@ -43,6 +44,7 @@ const QUICK_DIRECTIONS = [
+ 
+ export const SurgeryRoomView: React.FC<SurgeryRoomViewProps> = ({
+   report,
++  paidToken,
+   focusedBlockId,
+   onUpdateRewriteBlock,
+   onJumpToPin,
+@@ -231,8 +233,9 @@ export const SurgeryRoomView: React.FC<SurgeryRoomViewProps> = ({
+     try {
+       const resp = await fetch('/api/reroll', {
+         method: 'POST',
+-        headers: { 'Content-Type': 'application/json' },
++        headers: { 'Content-Type': 'application/json', ...(paidToken ? { Authorization: 'Bearer ' + paidToken } : {}) },
+         body: JSON.stringify({
++          operationId: crypto.randomUUID(),
+           assetTitle: report.assetTitle,
+           targetIcp: report.targetIcp,
+           primaryGoal: report.primaryGoal,

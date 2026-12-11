@@ -1,0 +1,119 @@
+diff --git a/src/components/PricingGateModal.tsx b/src/components/PricingGateModal.tsx
+index cf0810f..d11cf57 100644
+--- a/src/components/PricingGateModal.tsx
++++ b/src/components/PricingGateModal.tsx
+@@ -14,7 +14,7 @@ import type { AppGateState } from '../types/audit';
+ interface PricingGateModalProps {
+   gateState: AppGateState;
+   triggeredByLimit: boolean;
+-  onUnlockPro: (token: string) => void;
++  onUnlockPro: (token: string, used: number, limit: number) => void;
+   onClose: () => void;
+ }
+ 
+@@ -90,8 +90,8 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+       }
+ 
+       setCodeInput('');
+-      setCodeSuccess('Unlimited Pro unlocked for this session (server-verified).');
+-      onUnlockPro(data.token);
++      setCodeSuccess('Paid pass active for this session.');
++      onUnlockPro(data.token, data.used, data.limit);
+     } catch {
+       setCodeError('Could not reach verification server. Please retry.');
+     } finally {
+@@ -127,19 +127,19 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+                 }`}
+               >
+                 {gateState.proUnlocked
+-                  ? 'Pro Access Active — Unlimited Live Audits Unlocked'
++                  ? ('Paid pass · ' + remaining + ' of ' + gateState.freeTeardownLimit + ' audit starts left')
+                   : !gateState.serverEnforcedGate
+                     ? 'Lab Mode Active — Unlimited Audits Unlocked'
+                     : triggeredByLimit || remaining === 0
+-                      ? 'Free Live Audit Quota Reached (0 Remaining)'
++                      ? 'Activate a paid pass to start a live audit'
+                       : `Free Tier: ${remaining}/${gateState.freeTeardownLimit} Live Audits Remaining`}
+               </span>
+             </div>
+             <h2 className="text-base sm:text-lg font-semibold text-[#1F2629]">
+-              Unlock Unlimited Multi-Persona Conversion Forensics
++              Choose an audit plan
+             </h2>
+             <p className="text-xs text-[#465155]">
+-              Built-in interactive demos remain free forever. Quota is enforced server-side and only decrements after a completed live AI teardown—never on failed or aborted runs.
++              Demos, saved reports and PDF exports are unlimited. Paid starts count when sent to Gemini, including cancellations and provider failures. An automatic validation retry is included.
+             </p>
+           </div>
+           <button
+@@ -179,7 +179,7 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+                 </li>
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+-                  <span>Unlimited single-block Rewrite Re-Rolls</span>
++                  <span>5 single-block rewrite starts</span>
+                 </li>
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+@@ -199,7 +199,7 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+             </a>
+           </div>
+ 
+-          {/* Offer 2: $24/mo — Unlimited Pro */}
++          {/* Offer 2: $29/month — 20 starts */}
+           <div className="bg-[#F7F7F4] border border-[#324E5B]/50 rounded-[4px] p-4 flex flex-col justify-between space-y-4">
+             <div className="space-y-3">
+               <div>
+@@ -221,26 +221,27 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+               <ul className="space-y-2 text-xs text-[#465155]">
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+-                  <span>Unlimited live PDF, screenshot &amp; copy audits</span>
++                  <span>20 new audit starts per paid month</span>
+                 </li>
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+-                  <span>v1-vs-v2 Delta Score Tracking &amp; client snapshots</span>
++                  <span>20 single-block rewrite starts per paid month</span>
+                 </li>
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+-                  <span>Client-ready White-Paper Executive PDF Reports</span>
++                  <span>Unlimited saved-report access and PDF exports</span>
+                 </li>
+               </ul>
+             </div>
+ 
+             <a
+-              href={pro.checkoutUrl}
++              href={pro.checkoutUrl || undefined}
++              aria-disabled={!pro.checkoutUrl}
+               target="_blank"
+               rel="noopener noreferrer"
+               className="w-full py-2.5 px-3 rounded-[4px] bg-[#1F2629] hover:bg-[#354348] text-[#F4F4F1] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors text-center"
+             >
+-              <span>{pro.ctaLabel}</span>
++              <span>{pro.checkoutUrl ? pro.ctaLabel : 'Checkout coming soon'}</span>
+               <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+             </a>
+           </div>
+@@ -276,8 +277,8 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+                   </p>
+                   <p>
+                     {proConfigured
+-                      ? 'Enter your Pro access code to obtain a signed session token for unlimited live teardowns.'
+-                      : 'PRO_ACCESS_CODE is not configured on this server. Set PRO_ACCESS_CODE in Settings > Secrets and restart to enable Pro unlocking.'}
++                      ? 'Paste the access pass issued for your paid period.'
++                      : 'Paid access has not been configured on this server.'}
+                   </p>
+                 </div>
+               </div>
+@@ -294,7 +295,7 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+                   placeholder={
+                     proConfigured
+                       ? 'Enter Pro access code...'
+-                      : 'Configure PRO_ACCESS_CODE in Secrets...'
++                      : 'Paid access unavailable'
+                   }
+                   aria-label="Pro access code"
+                   autoComplete="off"

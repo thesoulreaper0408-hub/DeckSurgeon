@@ -1,0 +1,46 @@
+diff --git a/src/config/appConfig.ts b/src/config/appConfig.ts
+index c362605..ba1d38e 100644
+--- a/src/config/appConfig.ts
++++ b/src/config/appConfig.ts
+@@ -1,24 +1,11 @@
+ import type { PersonaId, PinSeverity, PrimaryGoal, VerdictBand } from '../types/audit';
+ 
+-/**
+- * ============================================================================
+- * DECKSURGEON — 1-SWITCH MONETIZATION & CREDIT GATE CONFIGURATION
+- * ============================================================================
+- * - DEMO_UNLIMITED_MODE:
+- *     true  -> Infinite free testing (default for launch QA & demos).
+- *     false -> Enforces FREE_TEARDOWNS_LIMIT on live AI teardowns (built-in
+- *              Demos NEVER consume credits) and shows the Pricing Gate modal
+- *              when remaining credits reach 0.
+- * - FREE_TEARDOWNS_LIMIT: Number of free live AI teardowns before upgrade gate.
+- * - CHECKOUT_PACK_URL / CHECKOUT_PRO_URL: External Stripe/LemonSqueezy URLs.
+- * - Pro Access Code: Configure `PRO_ACCESS_CODE` in server Secrets (Settings >
+- *   Secrets) to let early buyers or testers unlock Unlimited Pro cleanly.
+- */
+-export const DEMO_UNLIMITED_MODE = true;
++// The server authorizes and meters live generation. Demos and local exports are free.
++export const DEMO_UNLIMITED_MODE = false;
+ export const FREE_TEARDOWNS_LIMIT = 2;
+ export const FREE_TEARDOWN_LIMIT = FREE_TEARDOWNS_LIMIT;
+ export const CHECKOUT_PACK_URL = 'https://checkout.decksurgeon.app/5-pack';
+-export const CHECKOUT_PRO_URL = 'https://checkout.decksurgeon.app/pro-monthly';
++export const CHECKOUT_PRO_URL = import.meta.env?.VITE_PRO_CHECKOUT_URL || '';
+ 
+ export const MONETIZATION_CONFIG = {
+   DEMO_UNLIMITED_MODE,
+@@ -34,10 +21,10 @@ export const MONETIZATION_CONFIG = {
+     },
+     pro: {
+       id: 'pro-monthly',
+-      title: 'Unlimited Pro',
+-      priceLabel: '$24/mo',
++      title: 'Pro · 20 audits',
++      priceLabel: '$29',
+       cadenceLabel: '/ month',
+-      ctaLabel: '$24/mo — Unlimited Pro',
++      ctaLabel: '$29/month — 20 audit starts',
+       checkoutUrl: CHECKOUT_PRO_URL,
+     },
+   },

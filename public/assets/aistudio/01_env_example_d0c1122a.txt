@@ -1,0 +1,27 @@
+diff --git a/.env.example b/.env.example
+index 12d7c58..53a6515 100644
+--- a/.env.example
++++ b/.env.example
+@@ -8,13 +8,13 @@ GEMINI_API_KEY="MY_GEMINI_API_KEY"
+ # Used for self-referential links, OAuth callbacks, and API endpoints.
+ APP_URL="MY_APP_URL"
+ 
+-# PRO_ACCESS_CODE: Operator-configured Pro unlock code for early buyers & testing.
+-# Set this in Settings > Secrets (or .env / .env.local). Never exposed to client JS.
+-PRO_ACCESS_CODE=""
+-
+-# DECKSURGEON_GATED_MODE: Set to "true" to enforce server-side free teardown limits.
+-# Defaults to "false" (unlimited lab mode).
+-DECKSURGEON_GATED_MODE="false"
+-
+-# FREE_TEARDOWNS_LIMIT: Number of free live AI teardowns allowed per client when gated mode is enabled.
++# Generate a private signing key with: openssl rand -hex 32
++DECKSURGEON_PLAN_SECRET=""
++# Set an absolute path on one persistent, shared-by-workers local disk.
++DECKSURGEON_QUOTA_STORE_PATH=""
++# Set to your verified $29/month checkout URL before building the frontend.
++VITE_PRO_CHECKOUT_URL=""
++# Optional anonymous trial. Enabling this spends API funds outside paid subscriptions.
++DECKSURGEON_ALLOW_FREE_LIVE="false"
++DECKSURGEON_GATED_MODE="true"
+ FREE_TEARDOWNS_LIMIT="2"

@@ -1,0 +1,13 @@
+diff --git a/scripts/capture-live-receipt.mjs b/scripts/capture-live-receipt.mjs
+index e12023b..45e9488 100644
+--- a/scripts/capture-live-receipt.mjs
++++ b/scripts/capture-live-receipt.mjs
+@@ -412,7 +412,7 @@ async function main() {
+     const startedAt = Date.now();
+     const res = await fetch(`${BASE_URL}/api/audit`, {
+       method: 'POST',
+-      headers: { 'Content-Type': 'application/json' },
++      headers: { 'Content-Type': 'application/json', ...(process.env.DECKSURGEON_RECEIPT_PASS ? { Authorization: 'Bearer ' + process.env.DECKSURGEON_RECEIPT_PASS } : {}) },
+       body: JSON.stringify(payload),
+     });
+     const body = await res.json().catch(() => ({}));

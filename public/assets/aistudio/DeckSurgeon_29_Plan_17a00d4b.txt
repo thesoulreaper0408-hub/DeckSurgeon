@@ -1,0 +1,885 @@
+diff --git a/.env.example b/.env.example
+index 12d7c58..53a6515 100644
+--- a/.env.example
++++ b/.env.example
+@@ -8,13 +8,13 @@ GEMINI_API_KEY="MY_GEMINI_API_KEY"
+ # Used for self-referential links, OAuth callbacks, and API endpoints.
+ APP_URL="MY_APP_URL"
+ 
+-# PRO_ACCESS_CODE: Operator-configured Pro unlock code for early buyers & testing.
+-# Set this in Settings > Secrets (or .env / .env.local). Never exposed to client JS.
+-PRO_ACCESS_CODE=""
+-
+-# DECKSURGEON_GATED_MODE: Set to "true" to enforce server-side free teardown limits.
+-# Defaults to "false" (unlimited lab mode).
+-DECKSURGEON_GATED_MODE="false"
+-
+-# FREE_TEARDOWNS_LIMIT: Number of free live AI teardowns allowed per client when gated mode is enabled.
++# Generate a private signing key with: openssl rand -hex 32
++DECKSURGEON_PLAN_SECRET=""
++# Set an absolute path on one persistent, shared-by-workers local disk.
++DECKSURGEON_QUOTA_STORE_PATH=""
++# Set to your verified $29/month checkout URL before building the frontend.
++VITE_PRO_CHECKOUT_URL=""
++# Optional anonymous trial. Enabling this spends API funds outside paid subscriptions.
++DECKSURGEON_ALLOW_FREE_LIVE="false"
++DECKSURGEON_GATED_MODE="true"
+ FREE_TEARDOWNS_LIMIT="2"
+diff --git a/README.md b/README.md
+index 98329c3..cf5208a 100644
+--- a/README.md
++++ b/README.md
+@@ -11,10 +11,9 @@ The home page explains how DeckSurgeon reviews pitch decks, landing pages and sa
+ 2. For live AI audits, configure environment variables in `.env.local` (or `.env`; `.env.local` overrides `.env`):
+    ```bash
+    GEMINI_API_KEY="your-gemini-api-key"
+-   # Optional server-side credit gate & Pro unlock:
+-   DECKSURGEON_GATED_MODE="false"
+-   FREE_TEARDOWNS_LIMIT="2"
+-   PRO_ACCESS_CODE=""
++   DECKSURGEON_PLAN_SECRET="<random 32-byte or longer secret>"
++   DECKSURGEON_QUOTA_STORE_PATH="/persistent-volume/decksurgeon.sqlite"
++   VITE_PRO_CHECKOUT_URL="<your verified $29/month checkout link>"
+    ```
+ 3. Run the full-stack development server (Express API + Vite middleware on port 3000):
+    ```bash
+@@ -47,3 +46,19 @@ node scripts/repair-quota-ledger.mjs --dry-run --json
+ ```
+ 
+ Inventory exits with status 2 if the SQLite file is absent and prints the resolved target. A damaged report blocks a charge. Restore the matching report file from a trusted backup and retry the original operation, or cancel an uncommitted teardown to release it.
++
++## Fulfill the $29 monthly plan
++
++Use Node 24, a single durable local disk for SQLite and its adjacent recovery files, and a shared signing key across restarts. The container's temporary filesystem cannot retain paid usage. Generate the secret once with `openssl rand -hex 32`. Keep it in server secrets and the operator environment. Update the actual recurring price in your merchant dashboard and configure its checkout URL before building. A payment link alone does not activate service.
++
++After verifying a successful payment in your merchant dashboard, issue a pass with the subscription ID and the exact UTC start and end of its paid billing period:
++
++```sh
++node --env-file-if-exists=.env.local scripts/issue-paid-pass.mjs monthly "$SUBSCRIPTION_ID" "$PERIOD_START_UTC" "$PERIOD_END_UTC"
++```
++
++Deliver the printed bearer pass privately to that buyer. They paste it under Plans → Settings & Pro Access Code. Use the same subscription ID and provider timestamps for redelivery. Reissuing the same period does not refill it. Issue the next period only after renewal payment settles. Canceled subscriptions expire at period end. For a five-audit pack use `pack`, a unique paid order ID, its purchase time and the communicated redemption expiry. This version uses manual fulfillment. A previously shared Pro code no longer grants paid access; issue individual passes to verified existing buyers. Leave the legacy PRO_ACCESS_CODE environment value in place during migration to preserve old quota-cookie signatures. For a live receipt, set DECKSURGEON_RECEIPT_PASS to an operator pass.
++
++Each paid month includes 20 audit starts and 20 separate rewrite starts. A pack includes five of each. Saved reports and exports are local and unmetered; users should back up important reports. Paid starts count at provider dispatch, including an interrupted run. One automatic validation retry shares that start. Oversize and invalid inputs rejected before dispatch consume no start. The default public experience offers interactive samples without paid AI calls. Optional anonymous trials incur separate costs.
++
++Standard Gemini 4 Hydrogen pricing used for the launch estimate: $1.50/M input and $7.50/M output tokens including thinking. Each audit call budgets 64,000 input and 16,384 output tokens; each rewrite 16,000 and 2,048. At two calls per start the model budget estimate is $10.33 per fully used month. A $13 per-period reservation ceiling also reconciles returned usage metadata. Missing receipts retain the reservation. This is a dispatch guard, not a Google billing cap. Verify a live invoice including thinking, fees, hosting, taxes and any refund costs before scaling. Revisit limits if model pricing changes.
+diff --git a/scripts/capture-live-receipt.mjs b/scripts/capture-live-receipt.mjs
+index e12023b..45e9488 100644
+--- a/scripts/capture-live-receipt.mjs
++++ b/scripts/capture-live-receipt.mjs
+@@ -412,7 +412,7 @@ async function main() {
+     const startedAt = Date.now();
+     const res = await fetch(`${BASE_URL}/api/audit`, {
+       method: 'POST',
+-      headers: { 'Content-Type': 'application/json' },
++      headers: { 'Content-Type': 'application/json', ...(process.env.DECKSURGEON_RECEIPT_PASS ? { Authorization: 'Bearer ' + process.env.DECKSURGEON_RECEIPT_PASS } : {}) },
+       body: JSON.stringify(payload),
+     });
+     const body = await res.json().catch(() => ({}));
+diff --git a/scripts/issue-paid-pass.mjs b/scripts/issue-paid-pass.mjs
+new file mode 100644
+index 0000000..b9173e8
+--- /dev/null
++++ b/scripts/issue-paid-pass.mjs
+@@ -0,0 +1,6 @@
++// Run only on the operator's machine after confirming a settled payment.
++import { signGrant } from '../src/utils/paidPlan.ts';
++const [plan, account, periodStart, periodEnd] = process.argv.slice(2);
++if (!periodStart || !periodEnd) throw new Error('Expected: monthly|pack account-or-order-id period-start-UTC period-end-UTC');
++const start = Date.parse(periodStart), end = Date.parse(periodEnd);
++console.log(signGrant({ plan, account, start, end }, process.env.DECKSURGEON_PLAN_SECRET || ''));
+diff --git a/server.ts b/server.ts
+index 5e12ecc..51bd3c2 100644
+--- a/server.ts
++++ b/server.ts
+@@ -1,10 +1,11 @@
++import { readGrant, paidLimits, allowance, checkInput, PlanLimitError, type PaidAction } from './src/utils/paidPlan.ts';
+ import express, { type NextFunction, type Request, type Response } from 'express';
+ import crypto from 'node:crypto';
+ import fs from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
+ import { fileURLToPath } from 'node:url';
+-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
++import { GoogleGenAI, ThinkingLevel, type GenerateContentParameters } from '@google/genai';
+ import {
+   FULL_AUDIT_RESPONSE_SCHEMA,
+   FULL_AUDIT_SYSTEM_INSTRUCTION,
+@@ -48,14 +49,8 @@ const PORT = Number(process.env.PORT) || 3000;
+ const MODEL_NAME = 'gemini-4-hydrogen';
+ const AUDIT_TIMEOUT_MS = 90_000;
+ const REROLL_TIMEOUT_MS = 35_000;
+-const PRO_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+-const MAX_QUOTA_CLIENTS = 10_000;
+ 
+-function getEnvProCode(): string | null {
+-  const raw = process.env.PRO_ACCESS_CODE?.trim();
+-  if (!raw || raw === 'MY_PRO_ACCESS_CODE') return null;
+-  return raw;
+-}
++const MAX_QUOTA_CLIENTS = 10_000;
+ 
+ function isServerGatedMode(): boolean {
+   return process.env.DECKSURGEON_GATED_MODE === 'true';
+@@ -76,6 +71,7 @@ function createAiClient(): GoogleGenAI {
+   return new GoogleGenAI({
+     apiKey,
+     httpOptions: {
++      retryOptions: { attempts: 1 },
+       headers: {
+         'User-Agent': 'aistudio-build',
+       },
+@@ -98,6 +94,7 @@ function extractErrorMessage(
+   message: string;
+   retryable: boolean;
+ } {
++  if (err instanceof PlanLimitError) return { status: err.status, message: err.message, retryable: false };
+   if (opts?.timedOut) {
+     return {
+       status: 504,
+@@ -357,40 +354,47 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+     return crypto.timingSafeEqual(hashA, hashB);
+   }
+ 
+-  function mintProToken(): string {
+-    const payload = Buffer.from(
+-      JSON.stringify({
+-        sub: 'decksurgeon_pro',
+-        exp: Date.now() + PRO_SESSION_TTL_MS,
+-      }),
+-      'utf8'
+-    ).toString('base64url');
+-    return `${payload}.${signPayload(payload)}`;
+-  }
+-
+-  function verifyProToken(req: Request): boolean {
+-    if (!getEnvProCode()) return false;
+-    const authHeader = req.headers.authorization;
+-    if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+-    const token = authHeader.slice('Bearer '.length).trim();
+-    const parts = token.split('.');
+-    if (parts.length !== 2) return false;
+-    const [payloadB64, sig] = parts;
+-    const expectedSig = signPayload(payloadB64);
+-    if (!safeEqualStrings(sig, expectedSig)) return false;
+-    try {
+-      const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+-        sub?: string;
+-        exp?: number;
+-      };
+-      return (
+-        decoded.sub === 'decksurgeon_pro' &&
+-        typeof decoded.exp === 'number' &&
+-        decoded.exp > Date.now()
+-      );
+-    } catch {
+-      return false;
++  const planSecret = process.env.DECKSURGEON_PLAN_SECRET ?? '';
++  const configured = Buffer.byteLength(planSecret) >= 32;
++  // Existing free-audit trials require explicit operator opt-in. A request
++  // header or a missing/expired paid credential never enables lab mode.
++  const allowTrial = Boolean(options?.generateAuditRaw) ||
++    (process.env.DECKSURGEON_ALLOW_FREE_LIVE === 'true' && effectiveGatedMode());
++  const paidGrant = (req: Request) => readGrant(
++    req.headers.authorization?.replace(/^Bearer /, '') ?? '', planSecret
++  );
++
++  async function generate(req: Request, kind: PaidAction, op: string, attempt: 1 | 2,
++    contents: GenerateContentParameters['contents'], system: string,
++    config: NonNullable<GenerateContentParameters['config']>, signal: AbortSignal) {
++    const grant = paidGrant(req);
++    if (!grant && !(allowTrial && kind === 'audit' && !req.headers.authorization))
++      throw new PlanLimitError(402, 'Activate a paid pass for live AI. Saved reports and PDF exports remain available.');
++    if (grant && (!quotaStoreAvailable || !(options?.quotaLedgerPath || path.isAbsolute(process.env.DECKSURGEON_QUOTA_STORE_PATH ?? ''))))
++      throw new PlanLimitError(503, 'Configure the paid ledger on persistent storage before running a paid audit.');
++    if (grant && attempt === 1 && await quotaStore.paidUsage(grant, kind) >= allowance(grant))
++      throw new PlanLimitError(402, 'Your allowance for this paid period has been used.');
++    const ai = createAiClient();
++    const count = await ai.models.countTokens({ model: MODEL_NAME, contents, config: { abortSignal: signal } });
++    checkInput(kind, count.totalTokens, system, config.responseSchema);
++    signal.throwIfAborted();
++    if (grant) {
++      const state = await quotaStore.reservePaidAttempt(grant, kind, op, attempt);
++      if (state !== 'ok') throw new PlanLimitError(state === 'duplicate' ? 409 : 402,
++        state === 'duplicate' ? 'This operation already started. Open the existing report or start a new operation.' :
++        'Paid period expired or its usage limit was reached. Your saved reports remain available.');
+     }
++    const response = await ai.models.generateContent({
++      model: MODEL_NAME, contents,
++      config: { ...config, systemInstruction: system, maxOutputTokens: paidLimits[kind].output, abortSignal: signal },
++    });
++    const usage = response.usageMetadata;
++    if (grant && usage?.promptTokenCount != null && usage.totalTokenCount != null) {
++      const output = Math.max(usage.totalTokenCount - usage.promptTokenCount,
++        (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0));
++      await quotaStore.recordPaidUsage(grant, kind, op, attempt, usage.promptTokenCount, output);
++    }
++    return response.text ?? '';
+   }
+ 
+   function mintQuotaToken(clientId: string): string {
+@@ -442,8 +446,9 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+     knownUsed?: number
+   ) {
+     const identity = existingIdentity ?? resolveQuotaIdentity(req);
+-    const proConfigured = Boolean(getEnvProCode());
+-    const proUnlocked = verifyProToken(req);
++    const proConfigured = configured;
++    const grant = paidGrant(req);
++    const proUnlocked = Boolean(grant);
+     const gatedMode = effectiveGatedMode();
+     const freeTeardownLimit = effectiveFreeLimit();
+     let freeTeardownsUsed = knownUsed ?? 0;
+@@ -461,11 +466,11 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+       }
+     }
+     return {
+-      gatedMode,
++      gatedMode: gatedMode || !allowTrial || proUnlocked,
+       proConfigured,
+       proUnlocked,
+-      freeTeardownsUsed,
+-      freeTeardownLimit,
++      freeTeardownsUsed: grant ? await quotaStore.paidUsage(grant, 'audit') : freeTeardownsUsed,
++      freeTeardownLimit: grant ? allowance(grant) : allowTrial ? freeTeardownLimit : 0,
+       quotaToken: identity.quotaToken,
+       reportRetentionDays: quotaStore.getCommittedReportRetentionDays(),
+     };
+@@ -516,54 +521,23 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+   });
+ 
+   app.get('/api/pro-status', (req, res) => {
+-    const configured = Boolean(getEnvProCode());
+-    res.json({
+-      configured,
+-      source: configured ? 'env' : 'unconfigured',
+-      unlocked: verifyProToken(req),
+-      gatedMode: effectiveGatedMode(),
+-    });
++    res.json({ configured, unlocked: Boolean(paidGrant(req)), gatedMode: !allowTrial || effectiveGatedMode() });
+   });
+ 
+-  app.post('/api/unlock-pro', (req, res) => {
+-    const body = (req.body ?? {}) as Record<string, unknown>;
+-    const rawCode = typeof body.code === 'string' ? body.code.trim() : '';
+-    const envCode = getEnvProCode();
+-
+-    if (!envCode) {
+-      res.status(503).json({
+-        unlocked: false,
+-        proConfigured: false,
+-        error:
+-          'Pro access is not configured on this server. Set PRO_ACCESS_CODE in Settings > Secrets and restart.',
+-      });
+-      return;
+-    }
+-
+-    if (rawCode.length < 6 || rawCode.length > 64) {
+-      res.status(400).json({
+-        unlocked: false,
+-        proConfigured: true,
+-        error: 'Access code must be between 6 and 64 characters.',
+-      });
++  app.post('/api/unlock-pro', async (req, res) => {
++    const token = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
++    const grant = readGrant(token, planSecret);
++    if (!grant) {
++      res.status(configured ? 401 : 503).json({ unlocked: false, proConfigured: configured,
++        error: configured ? 'Invalid or expired paid pass.' : 'Paid access has not been configured.' });
+       return;
+     }
+-
+-    if (safeEqualStrings(rawCode, envCode)) {
+-      res.json({
+-        unlocked: true,
+-        proConfigured: true,
+-        source: 'env',
+-        token: mintProToken(),
+-      });
+-      return;
++    try {
++      const used = await quotaStore.paidUsage(grant, 'audit');
++      res.json({ unlocked: true, proConfigured: true, token, limit: allowance(grant), used });
++    } catch {
++      res.status(503).json({ unlocked: false, error: 'The paid usage ledger is unavailable. Please retry.' });
+     }
+-
+-    res.status(401).json({
+-      unlocked: false,
+-      proConfigured: true,
+-      error: 'Invalid Pro access code. Please check your code and try again.',
+-    });
+   });
+ 
+   const VALID_OP_ID = /^[A-Za-z0-9_-]{8,80}$/;
+@@ -764,6 +738,7 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+     const body = (req.body ?? {}) as Record<string, unknown>;
+     const opId = parseOperationId(body?.operationId) ?? `op_${crypto.randomBytes(10).toString('hex')}`;
+     const twoPhase = req.headers['x-decksurgeon-two-phase'] === '1';
++    const requestIdentity = resolveQuotaIdentity(req);
+     let trackedClientId: string | null = null;
+     let operationFinalized = false;
+     let resolveInFlightOp: (() => void) | null = null;
+@@ -776,13 +751,13 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+     }
+ 
+     try {
+-      const quotaIdentity = resolveQuotaIdentity(req);
++      const quotaIdentity = requestIdentity;
+       setQuotaCookie(req, res, quotaIdentity.quotaToken);
+       const gatedMode = effectiveGatedMode();
+-      const proUnlocked = verifyProToken(req);
++      const proUnlocked = Boolean(paidGrant(req));
+       const freeLimit = effectiveFreeLimit();
+       const isGatedRequest = gatedMode && !proUnlocked;
+-      const shouldTrackOperation = isGatedRequest || (twoPhase && quotaStoreAvailable);
++      const shouldTrackOperation = isGatedRequest || proUnlocked || (twoPhase && quotaStoreAvailable);
+ 
+       const rawPayloadBytes = Buffer.byteLength(JSON.stringify(req.body ?? {}), 'utf8');
+       if (rawPayloadBytes > MAX_AUDIT_PAYLOAD_BYTES) {
+@@ -1013,7 +988,6 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+             signal: lifecycle.signal,
+           });
+         }
+-        const ai = createAiClient();
+         const parts: Array<
+           { text: string } | { inlineData: { mimeType: string; data: string } }
+         > = [];
+@@ -1056,23 +1030,10 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+         const callParts = strictRetryHint
+           ? [...parts, { text: `\nIMPORTANT RETRY DIRECTIVE: ${strictRetryHint}` }]
+           : parts;
+-        const response = await ai.models.generateContent({
+-          model: MODEL_NAME,
+-          contents: { parts: callParts },
+-          config: {
+-            abortSignal: lifecycle.signal,
+-            systemInstruction: FULL_AUDIT_SYSTEM_INSTRUCTION,
+-            responseMimeType: 'application/json',
+-            responseSchema: FULL_AUDIT_RESPONSE_SCHEMA,
+-            thinkingConfig: {
+-              thinkingLevel:
+-                analysisDepth === 'deep_forensic'
+-                  ? ThinkingLevel.HIGH
+-                  : ThinkingLevel.MEDIUM,
+-            },
+-          },
+-        });
+-        return response.text ?? '';
++        return generate(req, 'audit', opId, strictRetryHint ? 2 : 1, { parts: callParts }, FULL_AUDIT_SYSTEM_INSTRUCTION, {
++          responseMimeType: 'application/json', responseSchema: FULL_AUDIT_RESPONSE_SCHEMA,
++          thinkingConfig: { thinkingLevel: analysisDepth === 'deep_forensic' ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM },
++        }, lifecycle.signal);
+       };
+ 
+       const parseAndValidate = (rawText: string) => {
+@@ -1186,6 +1147,11 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+       }
+     } catch (err) {
+       if (lifecycle.isDisconnected() || res.writableEnded) return;
++      if (err instanceof PlanLimitError && err.status === 402) {
++        const gateStatus = await buildGateStatus(req, requestIdentity).catch(() => undefined);
++        res.status(402).json({ error: err.message, limitReached: true, retryable: false, gateStatus });
++        return;
++      }
+       if (err instanceof QuotaPersistenceError) {
+         res.status(503).json({
+           error: `Quota ledger persistence error: ${err.message}`,
+@@ -1245,8 +1211,7 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+         return;
+       }
+ 
+-      const ai = createAiClient();
+-
++      const rerollId = parseOperationId(body.operationId) ?? crypto.randomUUID();
+       const prompt = [
+         `ASSET CONTEXT:`,
+         `- Title: ${assetTitle}`,
+@@ -1268,18 +1233,11 @@ export async function createDeckSurgeonApp(options?: CreateDeckSurgeonAppOptions
+       ].join('\n');
+ 
+       const runReroll = async (retryHint = '') => {
+-        const response = await ai.models.generateContent({
+-          model: MODEL_NAME,
+-          contents: retryHint ? `${prompt}\n\nIMPORTANT RETRY DIRECTIVE: ${retryHint}` : prompt,
+-          config: {
+-            abortSignal: lifecycle.signal,
+-            systemInstruction: REROLL_SYSTEM_INSTRUCTION,
+-            responseMimeType: 'application/json',
+-            responseSchema: REROLL_RESPONSE_SCHEMA,
+-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+-          },
+-        });
+-        return response.text ?? '';
++        const contents = retryHint ? prompt + '\nIMPORTANT RETRY DIRECTIVE: ' + retryHint : prompt;
++        return generate(req, 'reroll', rerollId, retryHint ? 2 : 1, contents, REROLL_SYSTEM_INSTRUCTION, {
++          responseMimeType: 'application/json', responseSchema: REROLL_RESPONSE_SCHEMA,
++          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
++        }, lifecycle.signal);
+       };
+ 
+       const parseAndValidateAngles = (rawText: string) => {
+diff --git a/src/App.tsx b/src/App.tsx
+index 5d5aaa5..f05609e 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -2456,6 +2456,7 @@ function DeckSurgeonShell({ initialView = 'home' }: { initialView?: AppView }) {
+ 
+               {activeView === 'surgery' && activeAudit && (
+                 <SurgeryRoomView
++                  paidToken={proTokenRef.current}
+                   report={activeAudit}
+                   focusedBlockId={focusedRewriteBlockId}
+                   onUpdateRewriteBlock={handleUpdateRewriteBlock}
+@@ -2551,10 +2552,10 @@ function DeckSurgeonShell({ initialView = 'home' }: { initialView?: AppView }) {
+           <PricingGateModal
+             gateState={gateState}
+             triggeredByLimit={pricingModal.triggeredByLimit}
+-            onUnlockPro={(token) => {
++            onUnlockPro={(token, used, limit) => {
+               proTokenRef.current = token;
+-              setGateState((prev) => ({ ...prev, proUnlocked: true }));
+-              showToast('success', 'Unlimited Pro unlocked for this session.');
++              setGateState((prev) => ({ ...prev, proUnlocked: true, freeTeardownsUsed: used, freeTeardownLimit: limit }));
++              showToast('success', 'Paid pass activated.');
+             }}
+             onClose={() =>
+               setPricingModal({ open: false, triggeredByLimit: false })
+diff --git a/src/components/PricingGateModal.tsx b/src/components/PricingGateModal.tsx
+index cf0810f..d11cf57 100644
+--- a/src/components/PricingGateModal.tsx
++++ b/src/components/PricingGateModal.tsx
+@@ -14,7 +14,7 @@ import type { AppGateState } from '../types/audit';
+ interface PricingGateModalProps {
+   gateState: AppGateState;
+   triggeredByLimit: boolean;
+-  onUnlockPro: (token: string) => void;
++  onUnlockPro: (token: string, used: number, limit: number) => void;
+   onClose: () => void;
+ }
+ 
+@@ -90,8 +90,8 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+       }
+ 
+       setCodeInput('');
+-      setCodeSuccess('Unlimited Pro unlocked for this session (server-verified).');
+-      onUnlockPro(data.token);
++      setCodeSuccess('Paid pass active for this session.');
++      onUnlockPro(data.token, data.used, data.limit);
+     } catch {
+       setCodeError('Could not reach verification server. Please retry.');
+     } finally {
+@@ -127,19 +127,19 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+                 }`}
+               >
+                 {gateState.proUnlocked
+-                  ? 'Pro Access Active — Unlimited Live Audits Unlocked'
++                  ? ('Paid pass · ' + remaining + ' of ' + gateState.freeTeardownLimit + ' audit starts left')
+                   : !gateState.serverEnforcedGate
+                     ? 'Lab Mode Active — Unlimited Audits Unlocked'
+                     : triggeredByLimit || remaining === 0
+-                      ? 'Free Live Audit Quota Reached (0 Remaining)'
++                      ? 'Activate a paid pass to start a live audit'
+                       : `Free Tier: ${remaining}/${gateState.freeTeardownLimit} Live Audits Remaining`}
+               </span>
+             </div>
+             <h2 className="text-base sm:text-lg font-semibold text-[#1F2629]">
+-              Unlock Unlimited Multi-Persona Conversion Forensics
++              Choose an audit plan
+             </h2>
+             <p className="text-xs text-[#465155]">
+-              Built-in interactive demos remain free forever. Quota is enforced server-side and only decrements after a completed live AI teardown—never on failed or aborted runs.
++              Demos, saved reports and PDF exports are unlimited. Paid starts count when sent to Gemini, including cancellations and provider failures. An automatic validation retry is included.
+             </p>
+           </div>
+           <button
+@@ -179,7 +179,7 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+                 </li>
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+-                  <span>Unlimited single-block Rewrite Re-Rolls</span>
++                  <span>5 single-block rewrite starts</span>
+                 </li>
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+@@ -199,7 +199,7 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+             </a>
+           </div>
+ 
+-          {/* Offer 2: $24/mo — Unlimited Pro */}
++          {/* Offer 2: $29/month — 20 starts */}
+           <div className="bg-[#F7F7F4] border border-[#324E5B]/50 rounded-[4px] p-4 flex flex-col justify-between space-y-4">
+             <div className="space-y-3">
+               <div>
+@@ -221,26 +221,27 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+               <ul className="space-y-2 text-xs text-[#465155]">
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+-                  <span>Unlimited live PDF, screenshot &amp; copy audits</span>
++                  <span>20 new audit starts per paid month</span>
+                 </li>
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+-                  <span>v1-vs-v2 Delta Score Tracking &amp; client snapshots</span>
++                  <span>20 single-block rewrite starts per paid month</span>
+                 </li>
+                 <li className="flex items-center gap-2">
+                   <Check className="w-3.5 h-3.5 text-[#276748] shrink-0" />
+-                  <span>Client-ready White-Paper Executive PDF Reports</span>
++                  <span>Unlimited saved-report access and PDF exports</span>
+                 </li>
+               </ul>
+             </div>
+ 
+             <a
+-              href={pro.checkoutUrl}
++              href={pro.checkoutUrl || undefined}
++              aria-disabled={!pro.checkoutUrl}
+               target="_blank"
+               rel="noopener noreferrer"
+               className="w-full py-2.5 px-3 rounded-[4px] bg-[#1F2629] hover:bg-[#354348] text-[#F4F4F1] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors text-center"
+             >
+-              <span>{pro.ctaLabel}</span>
++              <span>{pro.checkoutUrl ? pro.ctaLabel : 'Checkout coming soon'}</span>
+               <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+             </a>
+           </div>
+@@ -276,8 +277,8 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+                   </p>
+                   <p>
+                     {proConfigured
+-                      ? 'Enter your Pro access code to obtain a signed session token for unlimited live teardowns.'
+-                      : 'PRO_ACCESS_CODE is not configured on this server. Set PRO_ACCESS_CODE in Settings > Secrets and restart to enable Pro unlocking.'}
++                      ? 'Paste the access pass issued for your paid period.'
++                      : 'Paid access has not been configured on this server.'}
+                   </p>
+                 </div>
+               </div>
+@@ -294,7 +295,7 @@ export const PricingGateModal: React.FC<PricingGateModalProps> = ({
+                   placeholder={
+                     proConfigured
+                       ? 'Enter Pro access code...'
+-                      : 'Configure PRO_ACCESS_CODE in Secrets...'
++                      : 'Paid access unavailable'
+                   }
+                   aria-label="Pro access code"
+                   autoComplete="off"
+diff --git a/src/components/SurgeryRoomView.tsx b/src/components/SurgeryRoomView.tsx
+index f4d5323..2e46aa2 100644
+--- a/src/components/SurgeryRoomView.tsx
++++ b/src/components/SurgeryRoomView.tsx
+@@ -28,6 +28,7 @@ interface RerollUndoSnapshot {
+ }
+ 
+ interface SurgeryRoomViewProps {
++  paidToken: string | null;
+   report: AuditReport;
+   focusedBlockId: string | null;
+   onUpdateRewriteBlock: (blockId: string, updater: (block: RewriteBlock) => RewriteBlock) => void;
+@@ -43,6 +44,7 @@ const QUICK_DIRECTIONS = [
+ 
+ export const SurgeryRoomView: React.FC<SurgeryRoomViewProps> = ({
+   report,
++  paidToken,
+   focusedBlockId,
+   onUpdateRewriteBlock,
+   onJumpToPin,
+@@ -231,8 +233,9 @@ export const SurgeryRoomView: React.FC<SurgeryRoomViewProps> = ({
+     try {
+       const resp = await fetch('/api/reroll', {
+         method: 'POST',
+-        headers: { 'Content-Type': 'application/json' },
++        headers: { 'Content-Type': 'application/json', ...(paidToken ? { Authorization: 'Bearer ' + paidToken } : {}) },
+         body: JSON.stringify({
++          operationId: crypto.randomUUID(),
+           assetTitle: report.assetTitle,
+           targetIcp: report.targetIcp,
+           primaryGoal: report.primaryGoal,
+diff --git a/src/config/appConfig.ts b/src/config/appConfig.ts
+index c362605..ba1d38e 100644
+--- a/src/config/appConfig.ts
++++ b/src/config/appConfig.ts
+@@ -1,24 +1,11 @@
+ import type { PersonaId, PinSeverity, PrimaryGoal, VerdictBand } from '../types/audit';
+ 
+-/**
+- * ============================================================================
+- * DECKSURGEON — 1-SWITCH MONETIZATION & CREDIT GATE CONFIGURATION
+- * ============================================================================
+- * - DEMO_UNLIMITED_MODE:
+- *     true  -> Infinite free testing (default for launch QA & demos).
+- *     false -> Enforces FREE_TEARDOWNS_LIMIT on live AI teardowns (built-in
+- *              Demos NEVER consume credits) and shows the Pricing Gate modal
+- *              when remaining credits reach 0.
+- * - FREE_TEARDOWNS_LIMIT: Number of free live AI teardowns before upgrade gate.
+- * - CHECKOUT_PACK_URL / CHECKOUT_PRO_URL: External Stripe/LemonSqueezy URLs.
+- * - Pro Access Code: Configure `PRO_ACCESS_CODE` in server Secrets (Settings >
+- *   Secrets) to let early buyers or testers unlock Unlimited Pro cleanly.
+- */
+-export const DEMO_UNLIMITED_MODE = true;
++// The server authorizes and meters live generation. Demos and local exports are free.
++export const DEMO_UNLIMITED_MODE = false;
+ export const FREE_TEARDOWNS_LIMIT = 2;
+ export const FREE_TEARDOWN_LIMIT = FREE_TEARDOWNS_LIMIT;
+ export const CHECKOUT_PACK_URL = 'https://checkout.decksurgeon.app/5-pack';
+-export const CHECKOUT_PRO_URL = 'https://checkout.decksurgeon.app/pro-monthly';
++export const CHECKOUT_PRO_URL = import.meta.env?.VITE_PRO_CHECKOUT_URL || '';
+ 
+ export const MONETIZATION_CONFIG = {
+   DEMO_UNLIMITED_MODE,
+@@ -34,10 +21,10 @@ export const MONETIZATION_CONFIG = {
+     },
+     pro: {
+       id: 'pro-monthly',
+-      title: 'Unlimited Pro',
+-      priceLabel: '$24/mo',
++      title: 'Pro · 20 audits',
++      priceLabel: '$29',
+       cadenceLabel: '/ month',
+-      ctaLabel: '$24/mo — Unlimited Pro',
++      ctaLabel: '$29/month — 20 audit starts',
+       checkoutUrl: CHECKOUT_PRO_URL,
+     },
+   },
+diff --git a/src/utils/paidPlan.test.ts b/src/utils/paidPlan.test.ts
+new file mode 100644
+index 0000000..afac7b2
+--- /dev/null
++++ b/src/utils/paidPlan.test.ts
+@@ -0,0 +1,115 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtempSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { randomBytes } from 'node:crypto';
++import { once } from 'node:events';
++import { createDeckSurgeonApp } from '../../server.ts';
++import { DurableQuotaStore } from './quotaStore.ts';
++import { signGrant, readGrant, checkInput, type PaidGrant } from './paidPlan.ts';
++
++const now = Date.now();
++const paid: PaidGrant = { account: 'customer_1', plan: 'monthly', start: now - 60_000, end: now + 86400_000 };
++const secret = randomBytes(32).toString('hex');
++
++test('signed paid periods reject tampering, early use, expiration, oversized periods and wrong keys', () => {
++  const token = signGrant(paid, secret);
++  assert.deepEqual(readGrant(token, secret, paid.start), paid);
++  assert.equal(readGrant(token + 'x', secret), null);
++  assert.equal(readGrant(token, secret, paid.end), null);
++  assert.equal(readGrant(token, secret, paid.start - 1), null);
++  assert.equal(readGrant(token, 'x'.repeat(32)), null);
++  assert.throws(() => signGrant({ ...paid, end: paid.start + 33 * 86400_000 }, secret));
++  assert.throws(() => checkInput('reroll', 16_000, '', {}));
++  assert.throws(() => checkInput('audit', undefined, '', {}));
++});
++
++test('SQLite shares starts and retry reservations across workers and restarts; renewals are isolated', async () => {
++  const dir = mkdtempSync(join(tmpdir(),'ds-paid-'));
++  const ledger = join(dir,'ledger.sqlite');
++  const a = new DurableQuotaStore(ledger), b = new DurableQuotaStore(ledger);
++  try {
++    const states = await Promise.all(Array.from({ length: 24 }, (_, i) =>
++      (i % 2 ? a : b).reservePaidAttempt(paid, 'audit', 'op_' + i, 1)));
++    assert.equal(states.filter(s => s === 'ok').length, 20);
++    assert.equal(await b.reservePaidAttempt(paid, 'audit', 'op_0', 1), 'duplicate');
++    assert.equal(await b.reservePaidAttempt(paid, 'audit', 'op_0', 2), 'ok');
++    assert.equal(await a.reservePaidAttempt(paid, 'audit', 'op_0', 2), 'duplicate');
++    assert.equal(await b.reservePaidAttempt(paid, 'reroll', 'r0', 1), 'ok');
++    a.close(); b.close();
++    assert.equal(await a.paidUsage(paid,'audit'), 20);
++    assert.equal(await a.paidUsage({ ...paid, account: 'customer_2' },'audit'), 0);
++    const renewed = { ...paid, start: paid.end, end: paid.end + 86400_000 };
++    assert.equal(await a.paidUsage(renewed,'audit'), 0);
++    assert.equal(await a.reservePaidAttempt(renewed,'audit','future',1), 'expired');
++    await a.recordPaidUsage(paid,'reroll','r0',1,1,2_000_000);
++    assert.equal(await a.reservePaidAttempt(paid,'reroll','r1',1), 'budget');
++  } finally { a.close(); b.close(); rmSync(dir, { recursive: true, force: true }); }
++});
++
++test('HTTP checks both paid endpoints before billing, including new cookies and validation retries', async () => {
++  const dir = mkdtempSync(join(tmpdir(), 'ds-paid-http-'));
++  const prev = { ...process.env };
++  const fetchLocal = globalThis.fetch;
++  process.env.DECKSURGEON_PLAN_SECRET = secret;
++  process.env.GEMINI_API_KEY = 'local-verification-only';
++  delete process.env.DECKSURGEON_ALLOW_FREE_LIVE;
++  let calls = 0, counted = 100;
++  globalThis.fetch = async (input, init) => {
++    const url = input instanceof Request ? input.url : String(input);
++    if (url.startsWith('http://127.0.0.1:')) return fetchLocal(input, init);
++    assert.equal(new URL(url).hostname, 'generativelanguage.googleapis.com');
++    if (url.includes(':countTokens')) return Response.json({ totalTokens: counted });
++    assert.ok(url.includes(':generateContent'));
++    calls++;
++    const body = JSON.parse(String(init?.body));
++    assert.ok([2048,16384].includes(body.generationConfig.maxOutputTokens));
++    return Response.json({ candidates: [{ content: { parts: [{text: '{}'}] } }],
++      usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 2, thoughtsTokenCount: 4, totalTokenCount: 106 } });
++  };
++  const { app, quotaStore } = await createDeckSurgeonApp({ quotaLedgerPath: join(dir,'meter.sqlite'), serveFrontend: 'none' });
++  const server = app.listen(0,'127.0.0.1');
++  try {
++    await once(server,'listening');
++    const address = server.address() as {port: number};
++    const url = 'http://127.0.0.1:' + address.port;
++    const post = (endpoint: string, body: object, token = '') => fetchLocal(url + endpoint, {
++      method: 'POST', headers: { 'content-type': 'application/json', ...(token ? {authorization:'Bearer ' + token} : {}) },
++      body: JSON.stringify(body),
++    });
++    const pass = signGrant(paid, secret);
++    const audit = { operationId: 'sample_op_000', assetTitle: 'Test slide', assetType: 'raw_copy', targetIcp: 'Startup founders',
++      primaryGoal:'book_demos', analysisDepth:'standard', slides:[{label:'Hero',extractedText:'We help compare all sales cycle reports across teams.'}] };
++    const rewrite = { originalCopy: 'First version', customDirection: 'Be concrete' };
++    assert.equal((await post('/api/audit',audit)).status,402);
++    assert.equal((await post('/api/reroll',rewrite)).status,402);
++    assert.equal((await post('/api/unlock-pro',{code:pass})).status,200);
++    assert.equal((await post('/api/unlock-pro',{code:pass+'x'})).status,401);
++    counted = 90_000;
++    assert.equal((await post('/api/audit',audit,pass)).status,413);
++    assert.equal(await quotaStore.paidUsage(paid,'audit'),0);
++    counted = 100;
++    assert.equal((await post('/api/audit',{...audit,operationId:'sample_op_001'},pass)).status,502);
++    assert.equal(calls,2);
++    assert.equal(await quotaStore.paidUsage(paid,'audit'),1);
++    assert.equal((await post('/api/reroll',rewrite,pass)).status,502);
++    assert.equal(calls,4);
++    for (let i=1;i<20;i++) {
++      await quotaStore.reservePaidAttempt(paid,'audit','used'+i,1);
++      await quotaStore.reservePaidAttempt(paid,'reroll','used'+i,1);
++    }
++    // No cookies or saved browser identity are carried between these requests.
++    assert.equal((await post('/api/audit',{...audit,operationId:'another_operation'},pass)).status,402);
++    assert.equal((await post('/api/reroll',rewrite,pass)).status,402);
++    assert.equal(calls,4);
++    const status = await fetchLocal(url+'/api/gate-status',{headers:{authorization:'Bearer '+pass}});
++    assert.equal((await status.json()).freeTeardownsUsed,20);
++  } finally {
++    server.closeAllConnections(); await new Promise<void>(resolve=>server.close(()=>resolve()));
++    globalThis.fetch = fetchLocal; quotaStore.close(); rmSync(dir,{recursive:true,force:true});
++    for (const k of ['DECKSURGEON_PLAN_SECRET','GEMINI_API_KEY','DECKSURGEON_ALLOW_FREE_LIVE']) {
++      if (prev[k] === undefined) delete process.env[k]; else process.env[k]=prev[k];
++    }
++  }
++});
+diff --git a/src/utils/paidPlan.ts b/src/utils/paidPlan.ts
+new file mode 100644
+index 0000000..244d3fb
+--- /dev/null
++++ b/src/utils/paidPlan.ts
+@@ -0,0 +1,48 @@
++import { createHmac, timingSafeEqual } from 'node:crypto';
++
++export type PaidGrant = { account: string; plan: 'monthly' | 'pack'; start: number; end: number };
++export const paidLimits = {
++  audit: { input: 64_000, output: 16_384 },
++  reroll: { input: 16_000, output: 2_048 },
++} as const;
++export type PaidAction = keyof typeof paidLimits;
++export const allowance = (g: PaidGrant) => g.plan === 'monthly' ? 20 : 5;
++
++function valid(g: PaidGrant) {
++  return g && typeof g.account === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(g.account) &&
++    (g.plan === 'monthly' || g.plan === 'pack') && Number.isSafeInteger(g.start) &&
++    Number.isSafeInteger(g.end) && g.start > 0 && g.start < g.end &&
++    (g.plan === 'pack' || g.end - g.start <= 32 * 86400_000);
++}
++
++export function signGrant(g: PaidGrant, secret: string) {
++  if (Buffer.byteLength(secret) < 32 || !valid(g)) throw new Error('Invalid paid period, account, plan or signing key.');
++  const body = Buffer.from(JSON.stringify(g)).toString('base64url');
++  return body + '.' + createHmac('sha256', secret).update(body).digest('base64url');
++}
++
++export function readGrant(token: string, secret: string, now = Date.now()): PaidGrant | null {
++  if (!secret || token.length > 1024) return null;
++  try {
++    const body = token.split('.')[0];
++    const g = JSON.parse(Buffer.from(body, 'base64url').toString());
++    const expected = Buffer.from(signGrant(g, secret));
++    const given = Buffer.from(token);
++    return given.length === expected.length && timingSafeEqual(given, expected) &&
++      g.start <= now && now < g.end ? g : null;
++  } catch { return null; }
++}
++
++export class PlanLimitError extends Error {
++  readonly status: number;
++  constructor(status: number, message: string) { super(message); this.status = status; }
++}
++
++// Count multimodal user content with the provider. Reserve additional input for
++// the system instruction, response schema and message framing on each attempt.
++export function checkInput(kind: PaidAction, tokens: number | undefined, system: string, schema: unknown) {
++  const overhead = Buffer.byteLength(system) + Buffer.byteLength(JSON.stringify(schema)) + 1024;
++  if (!Number.isSafeInteger(tokens) || tokens! < 0) throw new PlanLimitError(503, 'Input size could not be verified. Please retry.');
++  if (tokens! + overhead > paidLimits[kind].input)
++    throw new PlanLimitError(413, 'Input exceeds the live review budget. Shorten the copy or use fewer slides.');
++}
+diff --git a/src/utils/quotaStore.ts b/src/utils/quotaStore.ts
+index cf98a54..c44d1e0 100644
+--- a/src/utils/quotaStore.ts
++++ b/src/utils/quotaStore.ts
+@@ -1,3 +1,4 @@
++import { allowance, paidLimits, type PaidAction, type PaidGrant } from './paidPlan.ts';
+ import crypto from 'node:crypto';
+ import fs from 'node:fs';
+ import os from 'node:os';
+@@ -768,6 +769,11 @@ export class DurableQuotaStore {
+ 
+       if (!this.schemaReady) {
+         this.db.exec(`
++          CREATE TABLE IF NOT EXISTS paid_attempts (
++            period TEXT NOT NULL, kind TEXT NOT NULL, operation TEXT NOT NULL,
++            attempt INTEGER NOT NULL, micro_usd INTEGER NOT NULL,
++            PRIMARY KEY(period, kind, operation, attempt)
++          );
+           CREATE TABLE IF NOT EXISTS meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+@@ -881,6 +887,45 @@ export class DurableQuotaStore {
+     }
+   }
+ 
++  private paidPeriod(g: PaidGrant) {
++    return JSON.stringify([g.plan, g.account, g.start]);
++  }
++
++  async paidUsage(g: PaidGrant, kind: PaidAction) {
++    return this.withTransaction(db => Number(db.prepare(
++      'SELECT count(*) AS used FROM paid_attempts WHERE period=? AND kind=? AND attempt=1'
++    ).get(this.paidPeriod(g), kind)?.used));
++  }
++
++  // Reserve provider spend BEFORE dispatch, across processes. Missing usage or
++  // an interrupted request retains its full reservation. A replay cannot dispatch again.
++  async reservePaidAttempt(g: PaidGrant, kind: PaidAction, op: string, attempt: 1 | 2) {
++    return this.withTransaction((db, now) => {
++      if (now < g.start || now >= g.end) return 'expired';
++      const period = this.paidPeriod(g);
++      const limits = paidLimits[kind];
++      const reserve = Math.ceil(limits.input * 1.5 + limits.output * 7.5);
++      const prev = db.prepare('SELECT max(attempt) AS last FROM paid_attempts WHERE period=? AND kind=? AND operation=?')
++        .get(period, kind, op);
++      if (Number(prev?.last ?? 0) !== attempt - 1) return 'duplicate';
++      const used = db.prepare('SELECT count(*) AS n FROM paid_attempts WHERE period=? AND kind=? AND attempt=1')
++        .get(period, kind);
++      if (attempt === 1 && Number(used?.n) >= allowance(g)) return 'limit';
++      const cost = db.prepare('SELECT coalesce(sum(micro_usd),0) AS total FROM paid_attempts WHERE period=?').get(period);
++      if (Number(cost?.total) + reserve > 13_000_000) return 'budget';
++      db.prepare('INSERT INTO paid_attempts VALUES(?,?,?,?,?)').run(period, kind, op, attempt, reserve);
++      return 'ok';
++    });
++  }
++
++  async recordPaidUsage(g: PaidGrant, kind: PaidAction, op: string, attempt: number, input: number, output: number) {
++    if (![input, output].every(n => Number.isSafeInteger(n) && n >= 0)) return;
++    await this.withTransaction(db => {
++      db.prepare('UPDATE paid_attempts SET micro_usd=? WHERE period=? AND kind=? AND operation=? AND attempt=?')
++        .run(Math.ceil(input * 1.5 + output * 7.5), this.paidPeriod(g), kind, op, attempt);
++    });
++  }
++
+   private ensureSecretAndMigrateLegacyUnlocked(db: DatabaseSync, nowMs: number): string {
+     const row = db
+       .prepare('SELECT value FROM meta WHERE key = ?')

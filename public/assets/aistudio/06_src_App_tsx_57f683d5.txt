@@ -1,0 +1,26 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index 5d5aaa5..f05609e 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -2456,6 +2456,7 @@ function DeckSurgeonShell({ initialView = 'home' }: { initialView?: AppView }) {
+ 
+               {activeView === 'surgery' && activeAudit && (
+                 <SurgeryRoomView
++                  paidToken={proTokenRef.current}
+                   report={activeAudit}
+                   focusedBlockId={focusedRewriteBlockId}
+                   onUpdateRewriteBlock={handleUpdateRewriteBlock}
+@@ -2551,10 +2552,10 @@ function DeckSurgeonShell({ initialView = 'home' }: { initialView?: AppView }) {
+           <PricingGateModal
+             gateState={gateState}
+             triggeredByLimit={pricingModal.triggeredByLimit}
+-            onUnlockPro={(token) => {
++            onUnlockPro={(token, used, limit) => {
+               proTokenRef.current = token;
+-              setGateState((prev) => ({ ...prev, proUnlocked: true }));
+-              showToast('success', 'Unlimited Pro unlocked for this session.');
++              setGateState((prev) => ({ ...prev, proUnlocked: true, freeTeardownsUsed: used, freeTeardownLimit: limit }));
++              showToast('success', 'Paid pass activated.');
+             }}
+             onClose={() =>
+               setPricingModal({ open: false, triggeredByLimit: false })

@@ -1,0 +1,67 @@
+diff --git a/src/utils/quotaStore.ts b/src/utils/quotaStore.ts
+index cf98a54..c44d1e0 100644
+--- a/src/utils/quotaStore.ts
++++ b/src/utils/quotaStore.ts
+@@ -1,3 +1,4 @@
++import { allowance, paidLimits, type PaidAction, type PaidGrant } from './paidPlan.ts';
+ import crypto from 'node:crypto';
+ import fs from 'node:fs';
+ import os from 'node:os';
+@@ -768,6 +769,11 @@ export class DurableQuotaStore {
+ 
+       if (!this.schemaReady) {
+         this.db.exec(`
++          CREATE TABLE IF NOT EXISTS paid_attempts (
++            period TEXT NOT NULL, kind TEXT NOT NULL, operation TEXT NOT NULL,
++            attempt INTEGER NOT NULL, micro_usd INTEGER NOT NULL,
++            PRIMARY KEY(period, kind, operation, attempt)
++          );
+           CREATE TABLE IF NOT EXISTS meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+@@ -881,6 +887,45 @@ export class DurableQuotaStore {
+     }
+   }
+ 
++  private paidPeriod(g: PaidGrant) {
++    return JSON.stringify([g.plan, g.account, g.start]);
++  }
++
++  async paidUsage(g: PaidGrant, kind: PaidAction) {
++    return this.withTransaction(db => Number(db.prepare(
++      'SELECT count(*) AS used FROM paid_attempts WHERE period=? AND kind=? AND attempt=1'
++    ).get(this.paidPeriod(g), kind)?.used));
++  }
++
++  // Reserve provider spend BEFORE dispatch, across processes. Missing usage or
++  // an interrupted request retains its full reservation. A replay cannot dispatch again.
++  async reservePaidAttempt(g: PaidGrant, kind: PaidAction, op: string, attempt: 1 | 2) {
++    return this.withTransaction((db, now) => {
++      if (now < g.start || now >= g.end) return 'expired';
++      const period = this.paidPeriod(g);
++      const limits = paidLimits[kind];
++      const reserve = Math.ceil(limits.input * 1.5 + limits.output * 7.5);
++      const prev = db.prepare('SELECT max(attempt) AS last FROM paid_attempts WHERE period=? AND kind=? AND operation=?')
++        .get(period, kind, op);
++      if (Number(prev?.last ?? 0) !== attempt - 1) return 'duplicate';
++      const used = db.prepare('SELECT count(*) AS n FROM paid_attempts WHERE period=? AND kind=? AND attempt=1')
++        .get(period, kind);
++      if (attempt === 1 && Number(used?.n) >= allowance(g)) return 'limit';
++      const cost = db.prepare('SELECT coalesce(sum(micro_usd),0) AS total FROM paid_attempts WHERE period=?').get(period);
++      if (Number(cost?.total) + reserve > 13_000_000) return 'budget';
++      db.prepare('INSERT INTO paid_attempts VALUES(?,?,?,?,?)').run(period, kind, op, attempt, reserve);
++      return 'ok';
++    });
++  }
++
++  async recordPaidUsage(g: PaidGrant, kind: PaidAction, op: string, attempt: number, input: number, output: number) {
++    if (![input, output].every(n => Number.isSafeInteger(n) && n >= 0)) return;
++    await this.withTransaction(db => {
++      db.prepare('UPDATE paid_attempts SET micro_usd=? WHERE period=? AND kind=? AND operation=? AND attempt=?')
++        .run(Math.ceil(input * 1.5 + output * 7.5), this.paidPeriod(g), kind, op, attempt);
++    });
++  }
++
+   private ensureSecretAndMigrateLegacyUnlocked(db: DatabaseSync, nowMs: number): string {
+     const row = db
+       .prepare('SELECT value FROM meta WHERE key = ?')
